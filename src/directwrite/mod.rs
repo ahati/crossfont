@@ -214,6 +214,61 @@ impl DirectWriteRasterizer {
         Ok(())
     }
 
+    /// The user's default font family, as chosen in the system configuration.
+    ///
+    /// Windows stores the console font the user picked through the console
+    /// properties dialog in `HKCU\Console` (`FaceName`). When that is absent
+    /// or empty, the DirectWrite font fallback resolves the system's default
+    /// for the user's locale instead.
+    pub fn system_default_family(&self) -> Option<String> {
+        use winapi::um::winreg::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_SZ};
+
+        let subkey: Vec<u16> = "Console".encode_utf16().chain(Some(0)).collect();
+        let value: Vec<u16> = "FaceName".encode_utf16().chain(Some(0)).collect();
+        let mut buf = [0u16; 128];
+        let mut size = (buf.len() * 2) as u32;
+        let status = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                subkey.as_ptr(),
+                value.as_ptr(),
+                RRF_RT_REG_SZ,
+                std::ptr::null_mut(),
+                buf.as_mut_ptr().cast(),
+                &mut size,
+            )
+        };
+        if status == 0 {
+            let len = (size as usize / 2).saturating_sub(1);
+            let name = String::from_utf16_lossy(&buf[..len]);
+            if !name.is_empty() && name != "(None)" {
+                return Some(name);
+            }
+        }
+
+        // No user choice recorded: DirectWrite's system fallback resolves
+        // the default for the user's locale.
+        let fallback = self.fallback_sequence.as_ref()?;
+        let utf16 = [' ' as u16];
+        let locale = get_current_locale();
+        let text_analysis_source_data = TextAnalysisSourceData { locale: &locale, length: 1 };
+        let text_analysis_source = TextAnalysisSource::from_text(
+            Box::new(text_analysis_source_data),
+            Cow::Borrowed(&utf16[..]),
+        );
+        let mapped = fallback.map_characters(
+            &text_analysis_source,
+            0,
+            1,
+            &self.available_fonts,
+            None,
+            FontWeight::Regular,
+            FontStyle::from(Slant::Normal),
+            FontStretch::Normal,
+        );
+        mapped.mapped_font.map(|font| font.family_name())
+    }
+
     fn get_fallback_font(&self, loaded_font: &Font, character: char) -> Option<dwrote::Font> {
         let fallback = self.fallback_sequence.as_ref()?;
 
