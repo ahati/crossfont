@@ -4,6 +4,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
+use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -53,7 +54,6 @@ pub struct DirectWriteRasterizer {
 }
 
 /// See [`DirectWriteRasterizer::register_memory_font`].
-#[derive(Debug)]
 pub struct MemoryFontRegistration {
     /// Family name the font is resolved by.
     pub family: String,
@@ -68,8 +68,18 @@ pub struct MemoryFontRegistration {
     pub data: Arc<dyn AsRef<[u8]> + Send + Sync>,
 }
 
+impl fmt::Debug for MemoryFontRegistration {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MemoryFontRegistration")
+            .field("family", &self.family)
+            .field("slant", &self.slant)
+            .field("weight", &self.weight)
+            .field("data", &self.data.as_ref().as_ref().len())
+            .finish()
+    }
+}
+
 /// A [`MemoryFontRegistration`] assigned its [`FontKey`].
-#[derive(Debug)]
 struct RegisteredMemoryFont {
     font_key: FontKey,
     /// The family as registered, for the loaded font's fallback lookups.
@@ -78,7 +88,7 @@ struct RegisteredMemoryFont {
     match_family: String,
     slant: Slant,
     weight: Weight,
-    data: Arc<Vec<u8>>,
+    data: Arc<dyn AsRef<[u8]> + Send + Sync>,
 }
 
 impl DirectWriteRasterizer {
