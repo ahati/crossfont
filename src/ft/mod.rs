@@ -660,7 +660,6 @@ impl FreeTypeRasterizer {
         }
 
         let key = self.load_face_with_glyph(glyph_key).unwrap_or(glyph_key.font_key);
-        eprintln!("FFG: -> system fallback served {:?}", glyph_key.character);
         key
     }
 
