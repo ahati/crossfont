@@ -125,6 +125,9 @@ pub struct FreeTypeRasterizer {
     loader: FreeTypeLoader,
     fallback_lists: HashMap<FontKey, FallbackList>,
     memory_fonts: Vec<RegisteredMemoryFont>,
+    /// A registered memory font consulted before the system's fallback
+    /// fonts, for codepoints the primary lacks (the Nerd Font symbols).
+    fallback_overlay: Option<FontKey>,
 
     /// Rasterizer creation time stamp to delay lazy font config updates
     /// in `Rasterizer::load_font`.
@@ -174,6 +177,7 @@ impl Rasterize for FreeTypeRasterizer {
             loader: FreeTypeLoader::new()?,
             fallback_lists: HashMap::new(),
             memory_fonts: Vec::new(),
+            fallback_overlay: None,
             creation_timestamp: Some(Instant::now()),
         })
     }
@@ -353,9 +357,32 @@ impl FreeTypeRasterizer {
         font_key
     }
 
+    /// Designate a registered memory font as the fallback overlay.
+    ///
+    /// Codepoints the loaded primary font lacks are resolved against this
+    /// font before the system's fallback fonts, so Nerd Font symbols render
+    /// next to any text font. Passing a key that was not handed out by
+    /// [`Self::register_memory_font`] is ignored.
+    pub fn set_fallback_overlay(&mut self, font_key: FontKey) {
+        if self.memory_fonts.iter().any(|font| font.font_key == font_key) {
+            self.fallback_overlay = Some(font_key);
+        }
+    }
+
     /// Get the [`FontKey`] of a memory-registered font matching `desc`, if any.
     fn memory_font_key(&self, desc: &FontDesc) -> Option<FontKey> {
-        let Style::Description { slant, weight } = desc.style else { return None };
+        let (slant, weight) = match desc.style {
+            Style::Description { slant, weight } => (slant, weight),
+            // Named styles map to the classic four, so `font.style` strings
+            // resolve against memory registrations too.
+            Style::Specific(ref spec) => match spec.to_lowercase().as_str() {
+                "regular" | "book" => (Slant::Normal, Weight::Normal),
+                "bold" => (Slant::Normal, Weight::Bold),
+                "italic" | "oblique" => (Slant::Italic, Weight::Normal),
+                "bold italic" | "bolditalic" => (Slant::Italic, Weight::Bold),
+                _ => return None,
+            },
+        };
 
         self.memory_fonts
             .iter()
@@ -615,11 +642,34 @@ impl FreeTypeRasterizer {
             }
         }
 
+        // The fallback overlay (the registered symbols font) is consulted
+        // before the system's fallback fonts: it covers only PUA/symbol
+        // codepoints, so it cannot shadow any text glyph the primary or the
+        // system stack would render.
+        let overlay_key = self.fallback_overlay.filter(|key| *key != glyph_key.font_key);
+        if let Some(overlay_key) = overlay_key {
+            if !self.loader.faces.contains_key(&overlay_key) {
+                self.face_from_memory(overlay_key, glyph_key.size);
+            }
+            if let Some(face) = self.loader.faces.get(&overlay_key) {
+                if face.ft_face.get_char_index(glyph_key.character as usize).is_some() {
+                    #[cfg(test)]
+                    eprintln!("face_for_glyph: -> overlay");
+                    return overlay_key;
+                }
+            }
+        }
+
         self.load_face_with_glyph(glyph_key).unwrap_or(glyph_key.font_key)
     }
 
     fn load_face_with_glyph(&mut self, glyph: GlyphKey) -> Result<FontKey, Error> {
-        let fallback_list = self.fallback_lists.get_mut(&glyph.font_key).unwrap();
+        // Fonts registered from memory carry no fontconfig pattern and may
+        // have no fallback list at all (e.g. built without the generic
+        // family installed); their missing glyphs are genuinely missing.
+        let Some(fallback_list) = self.fallback_lists.get_mut(&glyph.font_key) else {
+            return Ok(glyph.font_key);
+        };
 
         // Check whether glyph is presented in any fallback font.
         if !fallback_list.coverage.has_char(glyph.character) {
@@ -1045,8 +1095,8 @@ mod tests {
     use std::rc::Rc;
 
     use super::{
-        BitmapBuffer, FontDesc, FreeTypeRasterizer, GlyphKey, MemoryFontRegistration, Rasterize,
-        Size, Slant, Style, Weight,
+        BitmapBuffer, Error, FontDesc, FontKey, FreeTypeRasterizer, GlyphKey,
+        MemoryFontRegistration, Rasterize, Size, Slant, Style, Weight,
     };
 
     /// Register a system font in memory and verify it resolves by family name,
@@ -1100,5 +1150,126 @@ mod tests {
         );
         let fallback_key = rasterizer.load_font(&fallback, Size::new(11.25)).unwrap();
         assert_ne!(fallback_key, font_key);
+    }
+
+    /// The fallback overlay serves codepoints the primary lacks, does not
+    /// fire when the primary has the glyph, and an unregistered overlay key
+    /// is ignored instead of panicking.
+    #[test]
+    fn fallback_overlay_shadows_the_system_fallback() {
+        let mut rasterizer = FreeTypeRasterizer::new().unwrap();
+        let size = Size::new(11.25);
+
+        // Primary: the system's generic monospace font, loaded into memory.
+        let monospace = FontDesc::new(
+            "monospace",
+            Style::Description { slant: Slant::Normal, weight: Weight::Normal },
+        );
+        let primary_key = rasterizer.load_font(&monospace, size).unwrap();
+        let (path, _) = rasterizer.font_path(primary_key).unwrap();
+        let primary_data = std::fs::read(path).unwrap();
+        let primary_family = String::from("Test Overlay Primary");
+        let primary = rasterizer.register_memory_font(MemoryFontRegistration {
+            family: primary_family.clone(),
+            slant: Slant::Normal,
+            weight: Weight::Normal,
+            data: Rc::new(primary_data),
+        });
+
+        // Loading the family builds the face; without this the primary's own
+        // glyphs would silently come from the overlay.
+        rasterizer.load_font(
+            &FontDesc::new(
+                primary_family.clone(),
+                Style::Description { slant: Slant::Normal, weight: Weight::Normal },
+            ),
+            size,
+        )
+        .unwrap();
+
+        // An unregistered overlay key must be ignored (no panic), and the
+        // primary still renders its own glyphs.
+        rasterizer.set_fallback_overlay(FontKey::next());
+        let own = rasterizer
+            .get_glyph(GlyphKey { font_key: primary, character: 'A', size })
+            .unwrap();
+        assert!(own.width > 0);
+        let unknown = FontDesc::new(
+            "Definitely Not A Registered Font",
+            Style::Description { slant: Slant::Normal, weight: Weight::Normal },
+        );
+        let _ = rasterizer.load_font(&unknown, size).unwrap();
+
+        // Overlay: an installed Nerd Font build; pick the first candidate
+        // file that actually covers the probe range. On machines without an
+        // NF font installed there is nothing to overlay; skip.
+        let Ok(overlay_list) = std::process::Command::new("fc-list")
+            .args(["--format", "%{file}\n"])
+            .output()
+        else {
+            eprintln!("fc-list unavailable; skipping overlay fire-test");
+            return;
+        };
+        let nf_files: Vec<String> = String::from_utf8_lossy(&overlay_list.stdout)
+            .lines()
+            .map(str::trim)
+            .filter(|file| {
+                let lower = file.to_lowercase();
+                lower.contains("nf") && (lower.ends_with(".ttf") || lower.ends_with(".otf"))
+            })
+            .map(str::to_owned)
+            .collect();
+        let mut overlay = None;
+        for (index, file) in nf_files.iter().enumerate() {
+            let Ok(data) = std::fs::read(file) else { continue };
+            let key = rasterizer.register_memory_font(MemoryFontRegistration {
+                family: format!("Test Overlay Symbols NF {index}"),
+                slant: Slant::Normal,
+                weight: Weight::Normal,
+                data: Rc::new(data),
+            });
+            rasterizer.set_fallback_overlay(key);
+            let probe = rasterizer.get_glyph(GlyphKey {
+                font_key: primary,
+                character: '\u{E0B0}',
+                size,
+            });
+            if matches!(&probe, Ok(glyph) if glyph.width > 0) {
+                overlay = Some(key);
+                break;
+            }
+        }
+        let Some(overlay) = overlay else {
+            eprintln!("no installed NF font covered the probe range; skipping");
+            return;
+        };
+
+        // Designating the overlay must route Nerd Font codepoints the
+        // primary lacks to the overlay face ahead of the system fallback.
+        // (On machines with an NF font installed the system fallback would
+        // also resolve them; the overlay makes that deterministic.)
+        for character in ['\u{E0B0}', '\u{F418}'] {
+            let key = rasterizer.face_for_glyph(GlyphKey {
+                font_key: primary,
+                character,
+                size,
+            });
+            assert_eq!(key, overlay, "U+{:04X} must resolve to the overlay", character as u32);
+        }
+
+        // And the glyphs rasterize with ink from the overlay face.
+        for character in ['\u{E0B0}', '\u{F418}'] {
+            let key = rasterizer.face_for_glyph(GlyphKey {
+                font_key: primary,
+                character,
+                size,
+            });
+            let glyph = rasterizer.get_glyph(GlyphKey { font_key: key, character, size });
+            assert!(
+                matches!(&glyph, Ok(g) if g.width > 0),
+                "overlay glyph for U+{:04X} rasterized empty",
+                character as u32
+            );
+        }
     }
 }

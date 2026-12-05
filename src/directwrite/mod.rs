@@ -46,6 +46,10 @@ pub struct DirectWriteRasterizer {
     /// Fonts registered from memory through [`Self::register_memory_font`];
     /// they shadow the system collection during family matching.
     memory_fonts: Vec<RegisteredMemoryFont>,
+    /// The registered memory font consulted as a fallback overlay: it serves
+    /// codepoints the loaded primary lacks (the Nerd Font symbols) before
+    /// the system's fallback fonts are consulted.
+    fallback_overlay: Option<FontKey>,
 }
 
 /// See [`DirectWriteRasterizer::register_memory_font`].
@@ -158,6 +162,18 @@ impl DirectWriteRasterizer {
             data: font.data,
         });
         font_key
+    }
+
+    /// Designate a registered memory font as the fallback overlay.
+    ///
+    /// Codepoints the loaded primary font lacks are resolved against this
+    /// font before the system's fallback fonts, so Nerd Font symbols render
+    /// next to any text font. Passing a key that was not handed out by
+    /// [`Self::register_memory_font`] is ignored.
+    pub fn set_fallback_overlay(&mut self, font_key: FontKey) {
+        if self.memory_fonts.iter().any(|font| font.font_key == font_key) {
+            self.fallback_overlay = Some(font_key);
+        }
     }
 
     /// The [`FontKey`] of a memory-registered font matching `desc`, if any.
@@ -309,6 +325,7 @@ impl crate::Rasterize for DirectWriteRasterizer {
             available_fonts: FontCollection::system(),
             fallback_sequence: FontFallback::get_system_fallback(),
             memory_fonts: Vec::new(),
+            fallback_overlay: None,
         })
     }
 
@@ -403,11 +420,63 @@ impl crate::Rasterize for DirectWriteRasterizer {
     }
 
     fn get_glyph(&mut self, glyph: GlyphKey) -> Result<RasterizedGlyph, Error> {
+        // Materialize the designated overlay face once, before borrowing the
+        // font map, so the insert cannot conflict with the reads below.
+        if let Some(overlay_key) = self.fallback_overlay {
+            if !self.fonts.contains_key(&overlay_key) {
+                if let Some(registered) =
+                    self.memory_fonts.iter().find(|font| font.font_key == overlay_key)
+                {
+                    if let Some(font_file) = dwrote::FontFile::new_from_buffer(registered.data.clone())
+                    {
+                        if let Ok(face) =
+                            font_file.create_face(0, dwrite::DWRITE_FONT_SIMULATIONS_NONE)
+                        {
+                            let placeholder_glyph_index = face
+                                .get_glyph_indices(&[' ' as u32])
+                                .first()
+                                .copied()
+                                .unwrap_or(MISSING_GLYPH_INDEX);
+                            let font = Font {
+                                face,
+                                family_name: registered.family.clone(),
+                                weight: registered.weight.into(),
+                                style: registered.slant.into(),
+                                stretch: FontStretch::Normal,
+                                placeholder_glyph_index,
+                                // A memory font has no file for other
+                                // libraries to load.
+                                path: PathBuf::new(),
+                            };
+                            self.fonts.insert(overlay_key, font);
+                        }
+                    }
+                }
+            }
+        }
+
         let loaded_font = self.get_loaded_font(glyph.font_key)?;
 
         let loaded_fallback_font;
         let mut font = loaded_font;
         let mut glyph_index = self.get_glyph_index(&loaded_font.face, glyph.character);
+        if glyph_index == MISSING_GLYPH_INDEX {
+            // The fallback overlay (registered symbols font) is consulted
+            // before the system's fallback fonts: it covers only PUA/symbol
+            // codepoints and cannot shadow text rendering. Both borrows of
+            // `self.fonts` below are immutable, so they coexist.
+            if let Some(overlay_key) = self.fallback_overlay.filter(|key| *key != glyph.font_key)
+            {
+                if let Some(overlay) = self.fonts.get(&overlay_key) {
+                    let overlay_index =
+                        self.get_glyph_index(&overlay.face, glyph.character);
+                    if overlay_index != MISSING_GLYPH_INDEX {
+                        glyph_index = overlay_index;
+                        font = overlay;
+                    }
+                }
+            }
+        }
         if glyph_index == MISSING_GLYPH_INDEX {
             if let Some(fallback_font) = self.get_fallback_font(loaded_font, glyph.character) {
                 loaded_fallback_font = Font::from(fallback_font);
