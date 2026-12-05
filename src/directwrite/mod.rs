@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use dwrote::{
     FontCollection, FontFace, FontFallback, FontStretch, FontStyle, FontWeight, GlyphOffset,
@@ -42,6 +43,38 @@ pub struct DirectWriteRasterizer {
     keys: HashMap<FontDesc, FontKey>,
     available_fonts: FontCollection,
     fallback_sequence: Option<FontFallback>,
+    /// Fonts registered from memory through [`Self::register_memory_font`];
+    /// they shadow the system collection during family matching.
+    memory_fonts: Vec<RegisteredMemoryFont>,
+}
+
+/// See [`DirectWriteRasterizer::register_memory_font`].
+#[derive(Debug)]
+pub struct MemoryFontRegistration {
+    /// Family name the font is resolved by.
+    pub family: String,
+
+    /// Slant of the registered face.
+    pub slant: Slant,
+
+    /// Weight of the registered face.
+    pub weight: Weight,
+
+    /// The font file's contents; shared with the loaded face.
+    pub data: Arc<Vec<u8>>,
+}
+
+/// A [`MemoryFontRegistration`] assigned its [`FontKey`].
+#[derive(Debug)]
+struct RegisteredMemoryFont {
+    font_key: FontKey,
+    /// The family as registered, for the loaded font's fallback lookups.
+    family: String,
+    /// The lowercased family, for matching `FontDesc` names.
+    match_family: String,
+    slant: Slant,
+    weight: Weight,
+    data: Arc<Vec<u8>>,
 }
 
 impl DirectWriteRasterizer {
@@ -107,6 +140,80 @@ impl DirectWriteRasterizer {
         face.get_glyph_indices(&[character as u32]).first().copied().unwrap_or(MISSING_GLYPH_INDEX)
     }
 
+    /// Register a font from its in-memory file contents.
+    ///
+    /// The registration shadows every system font of the same family name,
+    /// provided the requested slant and weight match exactly, mirroring the
+    /// FreeType backend. The DirectWrite face is not built here: that happens
+    /// on the first [`Self::load_font`] that resolves to the registration,
+    /// through [`Self::load_memory_font`].
+    pub fn register_memory_font(&mut self, font: MemoryFontRegistration) -> FontKey {
+        let font_key = FontKey::next();
+        self.memory_fonts.push(RegisteredMemoryFont {
+            font_key,
+            family: font.family.clone(),
+            match_family: font.family.to_lowercase(),
+            slant: font.slant,
+            weight: font.weight,
+            data: font.data,
+        });
+        font_key
+    }
+
+    /// The [`FontKey`] of a memory-registered font matching `desc`, if any.
+    fn memory_font_key(&self, desc: &FontDesc) -> Option<FontKey> {
+        let Style::Description { slant, weight } = desc.style else { return None };
+
+        self.memory_fonts
+            .iter()
+            .find(|font| {
+                font.match_family == desc.name.to_lowercase()
+                    && font.slant == slant
+                    && font.weight == weight
+            })
+            .map(|font| font.font_key)
+    }
+
+    /// Build the [`Font`] of a memory-registered font.
+    ///
+    /// The face is created from the registered bytes through DirectWrite's
+    /// custom font file reference, so nothing touches the disk. Since the
+    /// family is unlikely to be installed system-wide, glyph fallbacks still
+    /// resolve through the system collection.
+    fn load_memory_font(&mut self, desc: &FontDesc, font_key: FontKey) -> Result<(), Error> {
+        let registered = self
+            .memory_fonts
+            .iter()
+            .find(|font| font.font_key == font_key)
+            .expect("memory font key without registration");
+
+        let font_file = dwrote::FontFile::new_from_buffer(registered.data.clone())
+            .ok_or_else(|| Error::FontNotFound(desc.clone()))?;
+        let face = font_file
+            .create_face(0, dwrite::DWRITE_FONT_SIMULATIONS_NONE)
+            .map_err(|_| Error::FontNotFound(desc.clone()))?;
+
+        let placeholder_glyph_index = face
+            .get_glyph_indices(&[' ' as u32])
+            .first()
+            .copied()
+            .unwrap_or(MISSING_GLYPH_INDEX);
+
+        let font = Font {
+            face,
+            family_name: registered.family.clone(),
+            weight: registered.weight.into(),
+            style: registered.slant.into(),
+            stretch: FontStretch::Normal,
+            placeholder_glyph_index,
+            // A memory font has no file for other libraries to load.
+            path: PathBuf::new(),
+        };
+
+        self.fonts.insert(font_key, font);
+        Ok(())
+    }
+
     fn get_fallback_font(&self, loaded_font: &Font, character: char) -> Option<dwrote::Font> {
         let fallback = self.fallback_sequence.as_ref()?;
 
@@ -146,6 +253,7 @@ impl crate::Rasterize for DirectWriteRasterizer {
             keys: HashMap::new(),
             available_fonts: FontCollection::system(),
             fallback_sequence: FontFallback::get_system_fallback(),
+            memory_fonts: Vec::new(),
         })
     }
 
@@ -191,6 +299,14 @@ impl crate::Rasterize for DirectWriteRasterizer {
         // Fast path if face is already loaded.
         if let Some(key) = self.keys.get(desc) {
             return Ok(*key);
+        }
+
+        // A memory-registered font shadows the system collection, mirroring
+        // the FreeType backend: the embedded default font must win over any
+        // installed family of the same name.
+        if let Some(font_key) = self.memory_font_key(desc) {
+            self.load_memory_font(desc, font_key)?;
+            return Ok(font_key);
         }
 
         let family = self
