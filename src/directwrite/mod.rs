@@ -65,7 +65,7 @@ pub struct MemoryFontRegistration {
     pub weight: Weight,
 
     /// The font file's contents; shared with the loaded face.
-    pub data: Arc<Vec<u8>>,
+    pub data: Arc<dyn AsRef<[u8]> + Send + Sync>,
 }
 
 /// A [`MemoryFontRegistration`] assigned its [`FontKey`].
