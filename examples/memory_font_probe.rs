@@ -150,7 +150,7 @@ fn run() {
                 family: String::from("Probe Symbols NF"),
                 slant: Slant::Normal,
                 weight: Weight::Normal,
-                data: Arc::new(overlay_data),
+                data: Arc::new(overlay_data) as Arc<dyn AsRef<[u8]> + Send + Sync>,
             });
 
         // Overlay disabled (designating the primary itself): the Nerd Font
