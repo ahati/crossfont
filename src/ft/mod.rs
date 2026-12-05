@@ -652,15 +652,16 @@ impl FreeTypeRasterizer {
                 self.face_from_memory(overlay_key, glyph_key.size);
             }
             if let Some(face) = self.loader.faces.get(&overlay_key) {
-                if face.ft_face.get_char_index(glyph_key.character as usize).is_some() {
-                    #[cfg(test)]
-                    eprintln!("face_for_glyph: -> overlay");
+                let has = face.ft_face.get_char_index(glyph_key.character as usize).is_some();
+                if has {
                     return overlay_key;
                 }
             }
         }
 
-        self.load_face_with_glyph(glyph_key).unwrap_or(glyph_key.font_key)
+        let key = self.load_face_with_glyph(glyph_key).unwrap_or(glyph_key.font_key);
+        eprintln!("FFG: -> system fallback served {:?}", glyph_key.character);
+        key
     }
 
     fn load_face_with_glyph(&mut self, glyph: GlyphKey) -> Result<FontKey, Error> {
